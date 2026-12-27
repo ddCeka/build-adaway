@@ -1,0 +1,98 @@
+name: Build AdAway APK
+
+on:
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: 'Target commit SHA or branch (leave empty for latest master)'
+        required: false
+        default: 'master'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  check-and-build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check latest AdAway commit
+        id: check
+        run: |
+          TARGET_REF="${{ inputs.commit_sha || 'master' }}"
+          FULL_SHA=$(curl -s "https://api.github.com/repos/AdAway/AdAway/commits/${TARGET_REF}" | jq -r '.sha')
+          SHORT_SHA=${FULL_SHA:0:7}
+          TAG_NAME="adaway-${SHORT_SHA}"
+
+          echo "full_sha=$FULL_SHA" >> $GITHUB_OUTPUT
+          echo "short_sha=$SHORT_SHA" >> $GITHUB_OUTPUT
+          echo "tag_name=$TAG_NAME" >> $GITHUB_OUTPUT
+
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/${TAG_NAME}")
+
+          if [ "$STATUS" -eq 200 ] && [ "${{ github.event_name }}" == "schedule" ]; then
+            echo "Release ${TAG_NAME} already exists. Skipping scheduled build."
+            echo "should_build=false" >> $GITHUB_OUTPUT
+          else
+            echo "should_build=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Checkout AdAway repository
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: AdAway/AdAway
+          ref: ${{ steps.check.outputs.full_sha }}
+          submodules: recursive
+
+      - name: Set up JDK 25
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/setup-java@v6
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        if: steps.check.outputs.should_build == 'true'
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Grant execute permission for gradlew
+        if: steps.check.outputs.should_build == 'true'
+        run: chmod +x gradlew
+
+      - name: Build Unsigned Release APK
+        if: steps.check.outputs.should_build == 'true'
+        run: ./gradlew assembleRelease
+
+      - name: Get latest Android Build Tools version
+        if: steps.check.outputs.should_build == 'true'
+        run: echo "BUILD_TOOLS_VERSION=$(ls /usr/local/lib/android/sdk/build-tools/ | tail -n 1)" >> $GITHUB_ENV
+
+      - name: Sign Release APK
+        if: steps.check.outputs.should_build == 'true'
+        id: sign
+        uses: r0adkll/sign-android-release@v1
+        env:
+          BUILD_TOOLS_VERSION: ${{ env.BUILD_TOOLS_VERSION }}
+        with:
+          releaseDirectory: app/build/outputs/apk/release
+          signingKeyBase64: ${{ secrets.SIGNING_KEY }}
+          alias: ${{ secrets.ALIAS }}
+          keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
+          keyPassword: ${{ secrets.KEY_PASSWORD }}
+
+      - name: Create GitHub Release
+        if: steps.check.outputs.should_build == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.check.outputs.tag_name }}
+          name: AdAway (${{ steps.check.outputs.short_sha }})
+          body: |
+            Automated signed release build from AdAway/AdAway.
+            - **Commit:** `${{ steps.check.outputs.full_sha }}`
+          files: ${{ steps.sign.outputs.signedReleaseFile }}
